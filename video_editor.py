@@ -67,43 +67,56 @@ def seconds_to_ts(s):
     return f"{h:02d}:{m:02d}:{ss:06.3f}"
 
 
-def cut_segment(ffmpeg, src, t_start, t_end, out_path):
-    """Extract [t_start, t_end] from src into out_path (lossless stream copy)."""
-    duration = t_end - t_start
-    cmd = [
-        ffmpeg, "-y",
-        "-ss", seconds_to_ts(t_start),
-        "-i", src,
-        "-t",  seconds_to_ts(duration),
-        "-c", "copy",
-        "-avoid_negative_ts", "make_zero",
-        out_path,
-    ]
+def has_audio(ffmpeg, src):
+    """Return True if src contains at least one audio stream."""
+    result = subprocess.run([ffmpeg, "-hide_banner", "-i", src],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    info = result.stderr.decode("utf-8", errors="replace")
+    return any("Stream #" in line and "Audio:" in line
+               for line in info.splitlines())
+
+
+def export_segments(ffmpeg, src, segments, out_path):
+    """Join the [t_start, t_end] segments of src into out_path, frame-accurately.
+
+    A stream copy ("-c copy") can only start a cut on a keyframe, so each
+    segment would silently grow back to the previous keyframe and the output
+    would run longer than expected.  Instead, trim exactly with filters and
+    re-encode once (high quality, visually lossless).
+    """
+    audio = has_audio(ffmpeg, src)
+    parts, labels = [], []
+    for i, (t_start, t_end) in enumerate(segments):
+        parts.append(f"[0:v]trim=start={t_start:.6f}:end={t_end:.6f},"
+                     f"setpts=PTS-STARTPTS[v{i}]")
+        labels.append(f"[v{i}]")
+        if audio:
+            parts.append(f"[0:a]atrim=start={t_start:.6f}:end={t_end:.6f},"
+                         f"asetpts=PTS-STARTPTS[a{i}]")
+            labels.append(f"[a{i}]")
+    n = len(segments)
+    a = 1 if audio else 0
+    parts.append("".join(labels) + f"concat=n={n}:v=1:a={a}[outv]"
+                 + ("[outa]" if audio else ""))
+
+    if out_path.lower().endswith(".webm"):
+        vcodec = ["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0"]
+        acodec = ["-c:a", "libopus", "-b:a", "160k"]
+    else:
+        vcodec = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                  "-pix_fmt", "yuv420p"]
+        acodec = ["-c:a", "aac", "-b:a", "192k"]
+
+    cmd = [ffmpeg, "-y", "-i", src,
+           "-filter_complex", ";".join(parts),
+           "-map", "[outv]"] + vcodec
+    if audio:
+        cmd += ["-map", "[outa]"] + acodec
+    cmd.append(out_path)
     subprocess.run(cmd, check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    creationflags=subprocess.CREATE_NO_WINDOW)
-
-
-def concat_segments(ffmpeg, segment_paths, out_path):
-    """Concatenate segment files into out_path using ffmpeg concat demuxer."""
-    with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".txt", delete=False, encoding="utf-8") as f:
-        list_path = f.name
-        for p in segment_paths:
-            f.write(f"file '{p.replace(chr(39), chr(39)+chr(92)+chr(39)+chr(39))}'\n")
-    try:
-        cmd = [
-            ffmpeg, "-y",
-            "-f", "concat", "-safe", "0",
-            "-i", list_path,
-            "-c", "copy",
-            out_path,
-        ]
-        subprocess.run(cmd, check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
-    finally:
-        os.unlink(list_path)
 
 
 # ── main application ──────────────────────────────────────────────────────────
@@ -693,22 +706,10 @@ class VideoEditor(tk.Tk):
         ).start()
 
     def _run_export(self, ffmpeg, src, kept_segments, out_path):
-        tmpdir = tempfile.mkdtemp()
         try:
-            seg_files = []
-            for i, (t_start, t_end) in enumerate(kept_segments):
-                seg_out = os.path.join(tmpdir, f"seg_{i:04d}.mp4")
-                self._gui(self._status_var.set,
-                          f"Cutting segment {i+1}/{len(kept_segments)}…")
-                cut_segment(ffmpeg, src, t_start, t_end, seg_out)
-                seg_files.append(seg_out)
-
-            self._gui(self._status_var.set, "Joining segments…")
-            if len(seg_files) == 1:
-                shutil.copy(seg_files[0], out_path)
-            else:
-                concat_segments(ffmpeg, seg_files, out_path)
-
+            self._gui(self._status_var.set,
+                      f"Cutting and joining {len(kept_segments)} segment(s)…")
+            export_segments(ffmpeg, src, kept_segments, out_path)
             self._gui(self._on_export_done, out_path)
 
         except subprocess.CalledProcessError as e:
@@ -719,7 +720,6 @@ class VideoEditor(tk.Tk):
             self._gui(messagebox.showerror, "Export failed", str(e))
             self._gui(self._status_var.set, f"Error: {e}")
         finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
             self._gui(self._set_ui_state, "normal")
             self._gui(self._progress.stop)
             self._gui(self._progress.pack_forget)
